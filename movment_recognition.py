@@ -4,13 +4,11 @@ import hid
 import numpy as np
 from ahrs.filters import Madgwick
 
-# מזהי חומרה רשמיים של Nintendo Joy-Con (R)
 VENDOR_ID = 0x057E
 PRODUCT_ID_R = 0x2007
 
-# מקדמי המרה רשמיים של שבב ה-IMU (LSM6DS3) ב-Joy-Con
-ACC_SCALE = 0.000244       # g per LSB (±8g range)
-GYRO_TO_RAD = np.radians(0.061035)  # rad/s per LSB (±2000 dps range)
+ACC_SCALE = 0.000244               # g per LSB (±8g range)
+GYRO_TO_RAD = np.radians(0.061035) # rad/s per LSB (±2000 dps range)
 
 
 class WandHardwareController:
@@ -21,19 +19,26 @@ class WandHardwareController:
 
         self.acc_filtered = None
         self.gyro_filtered = None
-        self.gyro_bias = np.zeros(3)
+        self.gyro_bias = np.zeros(3)  # נשמר ביחידות גולמיות (LSB)
 
-        # מצבי משחק ושליטה (נשמרים גם בזמן ניתוק רגעי)
+        # פרמטרים מכוילים לייצוב רציף בזמן החזקה ביד (Nintendo-style Dynamic ZUPT)
+        self.still_counter = 0
+        self.STILL_SAMPLES_REQUIRED = 60   # 0.175 שניות ב-200Hz לפני תחילת עדכון
+        self.BIAS_EMA_ALPHA = 0.03         # קצב התאמה חלק למניעת קפיצות
+        self.GYRO_STILL_THRESH_RAD = 0.035  # מכסה רעידת יד טבעית (~6.8 מעלות/שנייה)
+        self.ACC_GRAVITY_TOL = 0.12        # סטייה מותרת מ-1.0g
+        self.ACC_JERK_TOL = 0.06           # סף שינוי תאוצה על הנתון המסונן
+        self.prev_acc_filtered = None
+
+        # מצבי משחק ושליטה
         self.in_combat_mode = False
         self.gyro_aim_enabled = True
         self.last_sr_press = 0.0
         self.prev_buttons = {}
 
-        # חיבור ראשוני
         self._connect_blocking()
 
     def _connect_blocking(self):
-        """ממתין בסבלנות עד שה-Joy-Con זמין ב-Bluetooth ומאתחל אותו מחדש"""
         while True:
             try:
                 if self.dev is not None:
@@ -47,18 +52,17 @@ class WandHardwareController:
                 self.dev.set_nonblocking(False)
                 self.packet_num = 0
 
-                # אתחול דיווח מלא (0x30) + הפעלת IMU (0x40)
                 self._send_subcmd(0x03, b'\x30')
                 time.sleep(0.05)
                 self._send_subcmd(0x40, b'\x01')
                 time.sleep(0.05)
 
-                # איפוס פילטרים למניעת קפיצה ברגע החיבור מחדש
                 self.acc_filtered = None
                 self.gyro_filtered = None
+                self.prev_acc_filtered = None
+                self.still_counter = 0
                 self.prev_buttons = {}
 
-                # שחזור מצב הנורות שהיה לפני הניתוק
                 if self.in_combat_mode:
                     mask = 0xF if self.gyro_aim_enabled else 0x3
                     self.set_leds(player_mask=mask, home_on=True)
@@ -94,24 +98,52 @@ class WandHardwareController:
             pass
 
     def _parse_buttons(self, raw):
-        b3 = raw[3]
-        b4 = raw[4]
+        b3, b4 = raw[3], raw[4]
         return {
-            "Y": bool(b3 & 0x01),
-            "X": bool(b3 & 0x02),
-            "B": bool(b3 & 0x04),
-            "A": bool(b3 & 0x08),
-            "SR": bool(b3 & 0x10),
-            "SL": bool(b3 & 0x20),
-            "R": bool(b3 & 0x40),
-            "ZR": bool(b3 & 0x80),
-            "PLUS": bool(b4 & 0x02),
-            "R3": bool(b4 & 0x04),
-            "HOME": bool(b4 & 0x10),
+            "Y": bool(b3 & 0x01), "X": bool(b3 & 0x02), "B": bool(b3 & 0x04), "A": bool(b3 & 0x08),
+            "SR": bool(b3 & 0x10), "SL": bool(b3 & 0x20), "R": bool(b3 & 0x40), "ZR": bool(b3 & 0x80),
+            "PLUS": bool(b4 & 0x02), "R3": bool(b4 & 0x04), "HOME": bool(b4 & 0x10),
         }
 
-    def calibrate_bias(self, duration=2.0):
-        print("מכייל היסט ג'ירוסקופ (השאר את השלט ללא תזוזה)...")
+    def _update_dynamic_bias(self, acc_f, raw_gyro_lsb, is_casting):
+        """מזהה רגעי מנוחה (על שולחן או ביד יציבה) ומעדכן את היסט הג'ירוסקופ ברציפות"""
+        if is_casting:
+            self.still_counter = 0
+            self.prev_acc_filtered = acc_f.copy()
+            return False
+
+        gyr_corrected_rad = (raw_gyro_lsb - self.gyro_bias) * GYRO_TO_RAD
+        gyro_mag = np.linalg.norm(gyr_corrected_rad)
+        acc_mag = np.linalg.norm(acc_f)
+        acc_jerk = (
+            np.linalg.norm(acc_f - self.prev_acc_filtered)
+            if self.prev_acc_filtered is not None
+            else 0.0
+        )
+        self.prev_acc_filtered = acc_f.copy()
+
+        is_still = (
+            gyro_mag < self.GYRO_STILL_THRESH_RAD
+            and abs(acc_mag - 1.0) < self.ACC_GRAVITY_TOL
+            and acc_jerk < self.ACC_JERK_TOL
+        )
+
+        if is_still:
+            self.still_counter += 1
+            if self.still_counter >= self.STILL_SAMPLES_REQUIRED:
+                self.gyro_bias = (
+                    (1.0 - self.BIAS_EMA_ALPHA) * self.gyro_bias
+                    + self.BIAS_EMA_ALPHA * raw_gyro_lsb
+                )
+                return True
+        else:
+            self.still_counter = 0
+
+        return False
+
+    def calibrate_initial_bias(self, duration=0.5):
+        """כיול ראשוני קצר - הייצוב הרציף ימשיך לתקן כל זליגה בהמשך"""
+        print("מבצע אתחול ראשוני קצר (0.5 שנ')...")
         raw_gyros = []
         t_end = time.perf_counter() + duration
         while time.perf_counter() < t_end:
@@ -120,30 +152,31 @@ class WandHardwareController:
                 if raw and raw[0] == 0x30 and len(raw) >= 49:
                     for offset in (13, 25, 37):
                         _, _, _, gx, gy, gz = struct.unpack_from('<hhhhhh', bytes(raw), offset)
-                        raw_gyros.append([gx, gy, gz])
+                        # מערכת צירים ימנית תקנית עם Z חיובי כלפי מעלה: [gy, gx, -gz]
+                        raw_gyros.append([gy, gx, -gz])
             except OSError:
                 self._connect_blocking()
                 t_end = time.perf_counter() + duration
                 raw_gyros.clear()
 
-        self.gyro_bias = np.mean(raw_gyros, axis=0)
+        if raw_gyros:
+            self.gyro_bias = np.mean(raw_gyros, axis=0)
         self.acc_filtered = None
         self.gyro_filtered = None
-        print("הכיול הושלם.")
+        self.prev_acc_filtered = None
+        print("מוכן (ייצוב דינמי פעיל ברקע).")
 
     def step(self):
-        """קורא חבילה אחת ומחזיר (samples, buttons, events). מתחבר אוטומטית במקרה של ניתוק."""
         try:
             raw = self.dev.read(49, timeout_ms=100)
         except OSError:
             print("\n[WARNING] אבד קשר עם השלט (OSError) - מנסה להתחבר מחדש...")
             self._connect_blocking()
-            return [], {}, []
+            return [], {}, [], False
 
         if not raw or raw[0] != 0x30 or len(raw) < 49:
-            return [], {}, []
+            return [], {}, [], False
 
-        # 1. פענוח כפתורים וזיהוי שינויים
         buttons = self._parse_buttons(raw)
         events = []
         for btn, is_down in buttons.items():
@@ -152,19 +185,13 @@ class WandHardwareController:
                 events.append((btn, is_down))
         self.prev_buttons = buttons
 
-        # 2. מעבר בין מצב קרב למצב סיור בלחיצה על כפתור HOME (Toggle)
         for btn, is_down in events:
             if btn == "HOME" and is_down:
                 self.in_combat_mode = not self.in_combat_mode
-                if self.in_combat_mode:
-                    mask = 0xF if self.gyro_aim_enabled else 0x3
-                    self.set_leds(player_mask=mask, home_on=True)
-                    print("\n[MODE] Combat Mode ON (שרביט פעיל - לחץ HOME ליציאה)")
-                else:
-                    self.set_leds(player_mask=0x0, home_on=False)
-                    print("\n[MODE] Exploration Mode (שליטה רגילה)")
+                mask = (0xF if self.gyro_aim_enabled else 0x3) if self.in_combat_mode else 0x0
+                self.set_leds(player_mask=mask, home_on=self.in_combat_mode)
+                print(f"\n[MODE] {'Combat Mode ON' if self.in_combat_mode else 'Exploration Mode'}")
 
-        # 3. לחיצה כפולה על SR להחלפת מצב מצלמה
         for btn, is_down in events:
             if btn == "SR" and is_down:
                 now = time.perf_counter()
@@ -172,29 +199,44 @@ class WandHardwareController:
                     self.gyro_aim_enabled = not self.gyro_aim_enabled
                     if self.in_combat_mode:
                         self.set_leds(player_mask=(0xF if self.gyro_aim_enabled else 0x3), home_on=True)
-                    print(f"\n[AIM] מצב כוונת הוחלף ל: {'Gyro Aim' if self.gyro_aim_enabled else 'Stick Aim'}")
+                    print(f"\n[AIM] מצב כוונת: {'Gyro Aim' if self.gyro_aim_enabled else 'Stick Aim'}")
                 self.last_sr_press = now
 
-        # 4. חילוץ 3 דגימות IMU (גולמיות ל-ML + מסוננות ל-Madgwick)
         samples = []
+        is_stabilizing = False
+        is_casting = buttons.get("ZR", False)
+
         for offset in (13, 25, 37):
-            ax, ay, az, gx, gy, gz = struct.unpack_from('<hhhhhh', bytes(raw), offset)
-            acc = np.array([ax, ay, az], dtype=np.float64) * ACC_SCALE
-            gyr = (np.array([gx, gy, gz], dtype=np.float64) - self.gyro_bias) * GYRO_TO_RAD
+            ax_raw, ay_raw, az_raw, gx_raw, gy_raw, gz_raw = struct.unpack_from('<hhhhhh', bytes(raw), offset)
+
+            # מערכת צירים ימנית תקנית: X=ימינה, Y=קדימה (+1g לתקרה), Z=למעלה (+1g בשולחן)
+            acc = np.array([ay_raw, ax_raw, -az_raw], dtype=np.float64) * ACC_SCALE
+            raw_gyro_lsb = np.array([gy_raw, gx_raw, -gz_raw], dtype=np.float64)
 
             if self.acc_filtered is None:
-                self.acc_filtered = acc
-                self.gyro_filtered = gyr
+                self.acc_filtered = acc.copy()
             else:
                 self.acc_filtered = self.lpf_alpha * acc + (1.0 - self.lpf_alpha) * self.acc_filtered
-                self.gyro_filtered = self.lpf_alpha * gyr + (1.0 - self.lpf_alpha) * self.gyro_filtered
+
+            # עדכון ייצוב רציף מול התאוצה המסוננת
+            if self._update_dynamic_bias(self.acc_filtered, raw_gyro_lsb, is_casting):
+                is_stabilizing = True
+
+            gyr = (raw_gyro_lsb - self.gyro_bias) * GYRO_TO_RAD
+
+            if self.gyro_filtered is None:
+                self.gyro_filtered = gyr.copy()
+            else:
+                self.gyro_filtered = (
+                        self.lpf_alpha * gyr + (1.0 - self.lpf_alpha) * self.gyro_filtered
+                )
 
             samples.append({
                 "raw": (acc, gyr),
                 "filtered": (self.acc_filtered.copy(), self.gyro_filtered.copy())
             })
 
-        return samples, buttons, events
+        return samples, buttons, events, is_stabilizing
 
     def close(self):
         if self.dev is not None:
@@ -213,19 +255,39 @@ def quat_to_euler_deg(q):
     return roll, pitch, yaw
 
 
+def get_wand_elevation_deg(q):
+    """
+    מחשב את זווית ההרמה האמיתית של אורך השלט (ציר Y המקומי) ביחס לאופק.
+    מחזיר: +90° לתקרה, 0° אופקי, -90° לרצפה.
+    """
+    w, x, y, z = q / np.linalg.norm(q)
+    up_dot = 2.0 * (y * z + w * x)
+    return np.degrees(np.arcsin(np.clip(up_dot, -1.0, 1.0)))
+
+
 if __name__ == "__main__":
     wand = WandHardwareController(lpf_alpha=0.25)
     try:
-        wand.calibrate_bias(2.0)
-        madgwick = Madgwick(frequency=200.0, beta=0.04)
+        wand.calibrate_initial_bias(0.5)
+        madgwick = Madgwick(frequency=200.0, beta=1.5)  # beta גבוה להתכנסות מיידית בהדלקה
         q = np.array([1.0, 0.0, 0.0, 0.0])
 
-        yaw_center = 0.0
-        pitch_center = 0.0
+        # Warm-up: 50 חבילות (~0.25 שנ') לנעילה מיידית על כוח הכבידה
+        for _ in range(50):
+            samples, _, _, _ = wand.step()
+            for s in samples:
+                acc_f, gyr_f = s["filtered"]
+                q = madgwick.updateIMU(q, gyr=gyr_f, acc=acc_f)
 
-        print("מוכן! לחץ HOME למצב קרב, לחץ פעמיים על SR לכוונת, או החזק ZR:")
+        # חובה ליצור מופע חדש כדי ש-beta=0.04 יעדכן את ה-gain הפנימי!
+        madgwick = Madgwick(frequency=200.0, beta=0.04)
+
+        yaw_center = 0.0
+        elev_center = 0.0
+
+        print("מוכן! החזק את השלט יציב 0.2 שנ' ותראה [STABLE] ונעילת Yaw:")
         while True:
-            samples, buttons, events = wand.step()
+            samples, buttons, events, is_stabilizing = wand.step()
             for s in samples:
                 acc_f, gyr_f = s["filtered"]
                 q = madgwick.updateIMU(q, gyr=gyr_f, acc=acc_f)
@@ -234,24 +296,29 @@ if __name__ == "__main__":
                 continue
 
             roll, pitch, yaw = quat_to_euler_deg(q)
+            elev = get_wand_elevation_deg(q)
 
-            # איפוס מרכז המצלמה (Recenter) בלחיצה על PLUS
             for btn, is_down in events:
                 if btn == "PLUS" and is_down:
-                    yaw_center, pitch_center = yaw, pitch
+                    yaw_center, elev_center = yaw, elev
                     print("\n[CAMERA] מרכז המצלמה אופס!")
 
             rel_yaw = ((yaw - yaw_center + 180) % 360) - 180
-            rel_pitch = pitch - pitch_center
+            rel_elev = elev - elev_center
 
             if buttons.get("ZR"):
-                cam_status = "FROZEN (Recording Spell...)"
-            elif abs(rel_yaw) <= 15.0 and abs(rel_pitch) <= 15.0:
+                cam_status = "FROZEN (Casting...)"
+            elif abs(rel_yaw) <= 15.0 and abs(rel_elev) <= 15.0:
                 cam_status = "DEADZONE (0, 0)"
             else:
-                cam_status = f"ROTATE (dYaw={rel_yaw:+.1f}°, dPitch={rel_pitch:+.1f}°)"
+                cam_status = f"ROTATE (dYaw={rel_yaw:+.1f}°, dElev={rel_elev:+.1f}°)"
 
-            print(f"\rCombat:{int(wand.in_combat_mode)} | {cam_status:<30} | Pitch:{pitch:5.1f}°   ", end="", flush=True)
+            stab_tag = "STABLE" if is_stabilizing else "MOVING"
+            print(
+                f"\r[{stab_tag}] | {cam_status:<28} | Yaw:{yaw:6.1f}° | Elev:{elev:5.1f}°   ",
+                end="",
+                flush=True
+            )
 
     except KeyboardInterrupt:
         print("\nנסגר.")
