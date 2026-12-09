@@ -3,6 +3,7 @@ import time
 import hid
 import numpy as np
 from ahrs.filters import Madgwick
+from requests import delete
 
 VENDOR_ID = 0x057E
 PRODUCT_ID_R = 0x2007
@@ -166,7 +167,8 @@ class WandHardwareController:
         self.prev_acc_filtered = None
         print("מוכן (ייצוב דינמי פעיל ברקע).")
 
-    def step(self):
+    #return samples, buttons, events, is_stabilizing
+    def step(self) -> (list,dict,list,bool):
         try:
             raw = self.dev.read(49, timeout_ms=100)
         except OSError:
@@ -286,6 +288,12 @@ if __name__ == "__main__":
         elev_center = 0.0
 
         print("מוכן! החזק את השלט יציב 0.2 שנ' ותראה [STABLE] ונעילת Yaw:")
+
+        mid_cast = False
+        protego_active = False
+        casting_list = []
+        cast_time = None
+
         while True:
             samples, buttons, events, is_stabilizing = wand.step()
             for s in samples:
@@ -306,12 +314,40 @@ if __name__ == "__main__":
             rel_yaw = ((yaw - yaw_center + 180) % 360) - 180
             rel_elev = elev - elev_center
 
+            is_protego = buttons.get("R") and elev >= 45
+
             if buttons.get("ZR"):
                 cam_status = "FROZEN (Casting...)"
+                #g_elev, g_roll, g_yaw, acc_elev, acc_roll, acc_yaw
+                if not mid_cast:
+                    mid_cast = True
+                    cast_time = time.perf_counter()-0.005
+
+                for s in samples:
+                    accs,gyros = s["raw"]
+                    gyro_p,gyro_r,gyro_y = gyros
+                    acc_p,acc_r,acc_y = accs
+                    cast_time += 0.005
+                    casting_list.append((cast_time,gyro_p, gyro_r, gyro_y, acc_p, acc_r, acc_y))
+
+            elif is_protego:
+                cam_status = "Protego!"
             elif abs(rel_yaw) <= 15.0 and abs(rel_elev) <= 15.0:
                 cam_status = "DEADZONE (0, 0)"
             else:
                 cam_status = f"ROTATE (dYaw={rel_yaw:+.1f}°, dElev={rel_elev:+.1f}°)"
+
+            if mid_cast and not buttons.get("ZR"):
+                mid_cast = False
+                #serilize
+                casting_list = []
+                None
+
+            if is_protego and not protego_active:
+                protego_active = True
+                #sendUDP update to the mod
+            elif not buttons.get("R") and elev < 35.0:
+                protego_active = False
 
             stab_tag = "STABLE" if is_stabilizing else "MOVING"
             print(
